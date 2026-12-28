@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# roster — one versioned team of AI agents, shared by Claude Code, Antigravity,
+# Gemini CLI and Codex.  https://github.com/prasanna26/agent-roster
+set -euo pipefail
+
+ROSTER_VERSION="0.1.0"
+ROOT="${ROSTER_HOME:-$HOME/agents}"
+VERSIONS="$ROOT/versions"
+CURRENT="$ROOT/current"
+PREV_FILE="$ROOT/.previous"
+AGY_PLUGIN="$HOME/.gemini/config/plugins/agent-roster"
+DRY=0
+
+# ---------- helpers ----------
+die()  { echo "roster: $*" >&2; exit 1; }
+say()  { echo "  $*"; }
+run()  { if [ "$DRY" = 1 ]; then say "[dry-run] $*"; else "$@"; fi; }
+active() { if [ -L "$CURRENT" ]; then basename "$(readlink "$CURRENT")"; else echo "none"; fi; }
+need_init() { [ -L "$CURRENT" ] || die "not initialised — run: roster init"; }
+
+# ~ form of ROOT, used inside AGENTS.md / CLAUDE.md imports
+tilde_root() { case "$ROOT" in "$HOME"/*) echo "~${ROOT#"$HOME"}" ;; *) echo "$ROOT" ;; esac; }
+import_line() { echo "@$(tilde_root)/current/AGENTS.md"; }
+
+# portable in-place sed (GNU vs BSD)
+sed_i() { if sed --version >/dev/null 2>&1; then sed -i "$@"; else sed -i '' "$@"; fi; }
+
+# resolve the repo dir (for templates) even when bin/roster is symlinked
+repo_dir() {
+  local src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local dir; dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"; case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+
+agent_names() { for f in "$CURRENT"/agents/*.md; do [ -e "$f" ] && basename "$f" .md; done; }
+
+ensure_trace_dirs() {
+  local n
+  for n in $(agent_names); do
+    mkdir -p "$ROOT/traces/$n"; [ -e "$ROOT/traces/$n/log.jsonl" ] || : > "$ROOT/traces/$n/log.jsonl"
+  done
+  mkdir -p "$ROOT/reviews"
+}
+
+usage() {
+  cat <<EOF
+roster $ROSTER_VERSION — a versioned team of AI agents for all your coding tools
+home: $ROOT  (override with ROSTER_HOME)
+
+Setup
+  init                 create $(tilde_root) with v0 from the bundled template
+  link [--dry-run]     connect Claude Code, Antigravity, Gemini CLI and Codex to the active version
+  unlink [--dry-run]   remove everything 'link' created (your agents and traces stay)
+
+Versions
+  status               active version, tool links, trace counts, last review
+  list                 list versions
+  new <vN> [from]      copy a version (default: active) to start the next one
+  use <vN>             make <vN> active (relinks tools that need regenerating)
+  rollback             return to the previously active version
+  diff <vA> [vB]       compare two versions (default vB: active)
+
+Traces & review
+  traces               trace lines per agent
+  review [claude|agy]  run the Chief of Staff weekly review headlessly
+EOF
+}
+
+# ---------- init ----------
+cmd_init() {
+  [ -e "$VERSIONS" ] && die "$ROOT already has versions/ — nothing to do (see: roster status)"
+  local tpl; tpl="$(repo_dir)/template"
+  [ -f "$tpl/AGENTS.md" ] || die "template not found at $tpl"
+  mkdir -p "$VERSIONS"
+  cp -R "$tpl" "$VERSIONS/v0"
+  echo v0 > "$VERSIONS/v0/VERSION"
+  local t; t="$(tilde_root)"
+  if [ "$t" != "~/agents" ]; then
+    find "$VERSIONS/v0" -name '*.md' -print0 | while IFS= read -r -d '' f; do sed_i "s#~/agents#$t#g" "$f"; done
+  fi
+  ln -sfn "versions/v0" "$CURRENT"
+  ensure_trace_dirs
+  [ -e "$ROOT/traces/chief-of-staff/board.md" ] || printf '# Board\n\n## Active\n\n## Archive\n' > "$ROOT/traces/chief-of-staff/board.md"
+  [ -e "$ROOT/traces/chief-of-staff/ideas.md" ] || printf '# Setup ideas\n\n' > "$ROOT/traces/chief-of-staff/ideas.md"
+  [ -e "$ROOT/traces/marketing/voice.md" ] || printf '# My voice\n\n## Past posts I liked\n\n## Phrases I use\n\n## Never say\n\n## Topics I care about\n' > "$ROOT/traces/marketing/voice.md"
+  echo "Created $ROOT with v0 ($(agent_names | wc -l | tr -d ' ') agents)."
+  echo "Next: personalise $VERSIONS/v0/AGENTS.md (section 6), then run: roster link --dry-run && roster link"
+}
+
+# ---------- link / unlink ----------
+# point link $1 at $2 unless a real, non-empty file/dir is in the way
+safe_link() {
+  local link="$1" target="$2"
+  if [ -L "$link" ]; then run ln -sfn "$target" "$link"; say "updated $link"
+  elif [ -d "$link" ]; then
+    if [ -z "$(ls -A "$link")" ]; then run rmdir "$link"; run ln -s "$target" "$link"; say "linked  $link"
+    else say "SKIPPED $link (real folder with files — move them into $(tilde_root)/current/agents, then re-run)"; fi
+  elif [ -f "$link" ]; then
+    if [ ! -s "$link" ]; then run rm "$link"; run ln -s "$target" "$link"; say "linked  $link (replaced empty file)"
+    else say "SKIPPED $link (has content — merge it into AGENTS.md, remove it, re-run)"; fi
+  else run ln -s "$target" "$link"; say "linked  $link"; fi
+}
+
+# remove link $1 only if it's a symlink pointing into ROOT
+safe_unlink() {
+  local link="$1"
+  if [ -L "$link" ] && case "$(readlink "$link")" in "$ROOT"/*) true ;; *) false ;; esac; then
+    run rm "$link"; say "removed $link"
+  fi
+}
+
+# Antigravity needs its own frontmatter, so its subagents are generated copies
+gen_agy() {
+  [ -d "$HOME/.gemini" ] || { say "~/.gemini not found — skipped Antigravity plugin"; return 0; }
+  local v; v="$(active)"
+  if [ "$DRY" = 1 ]; then say "[dry-run] regenerate $AGY_PLUGIN from $v"; return 0; fi
+  rm -rf "$AGY_PLUGIN"; mkdir -p "$AGY_PLUGIN/agents"
+  cat > "$AGY_PLUGIN/plugin.json" <<EOF
+{
+  "name": "agent-roster",
+  "displayName": "agent-roster ($v)",
+  "version": "${v#v}.0.0",
+  "description": "Generated by roster from $(tilde_root)/current. Edit the source version and run: roster link"
+}
+EOF
+  local f n main desc
+  for f in "$CURRENT"/agents/*.md; do
+    n="$(basename "$f" .md)"; main=false; [ "$n" = "chief-of-staff" ] && main=true
+    desc="$(awk '/^---$/{c++; next} c==1 && /^description:/{sub(/^description:[ ]*/,""); print; exit}' "$f")"
+    {
+      echo "---"; echo "name: $n"; echo "description: >-"; echo "  $desc"
+      echo "subagent: true"; echo "mainAgent: $main"
+      echo "tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]"
+      echo "---"; awk '/^---$/{c++; next} c>=2' "$f"
+    } > "$AGY_PLUGIN/agents/$n.md"
+  done
+  say "generated $AGY_PLUGIN ($v)"
+}
+
+cmd_link() {
+  need_init
+  [ "$DRY" = 0 ] && ensure_trace_dirs
+  local imp; imp="$(import_line)"
+  echo "Claude Code:"
+  if [ -d "$HOME/.claude" ]; then
+    safe_link "$HOME/.claude/agents" "$CURRENT/agents"
+    if grep -qF "$imp" "$HOME/.claude/CLAUDE.md" 2>/dev/null; then say "CLAUDE.md already imports AGENTS.md"
+    elif [ "$DRY" = 1 ]; then say "[dry-run] append '$imp' to ~/.claude/CLAUDE.md"
+    else printf "\n# agent-roster (versioned agents shared across tools)\n%s\n" "$imp" >> "$HOME/.claude/CLAUDE.md"; say "added import to ~/.claude/CLAUDE.md"; fi
+  else say "~/.claude not found — skipped"; fi
+  echo "Antigravity / Gemini CLI:"
+  if [ -d "$HOME/.gemini" ]; then safe_link "$HOME/.gemini/GEMINI.md" "$CURRENT/AGENTS.md"; gen_agy
+  else say "~/.gemini not found — skipped"; fi
+  echo "Codex:"
+  if [ -d "$HOME/.codex" ]; then safe_link "$HOME/.codex/AGENTS.md" "$CURRENT/AGENTS.md"
+  else say "~/.codex not found — skipped (re-run after installing Codex)"; fi
+}
+
+cmd_unlink() {
+  local imp; imp="$(import_line)"
+  safe_unlink "$HOME/.claude/agents"
+  safe_unlink "$HOME/.gemini/GEMINI.md"
+  safe_unlink "$HOME/.codex/AGENTS.md"
+  if grep -qF "$imp" "$HOME/.claude/CLAUDE.md" 2>/dev/null; then
+    if [ "$DRY" = 1 ]; then say "[dry-run] remove import from ~/.claude/CLAUDE.md"
+    else
+      grep -vF "$imp" "$HOME/.claude/CLAUDE.md" | grep -vF "# agent-roster (versioned agents shared across tools)" > "$HOME/.claude/CLAUDE.md.roster-tmp" || true
+      mv "$HOME/.claude/CLAUDE.md.roster-tmp" "$HOME/.claude/CLAUDE.md"; say "removed import from ~/.claude/CLAUDE.md"
+    fi
+  fi
+  if [ -d "$AGY_PLUGIN" ]; then run rm -rf "$AGY_PLUGIN"; say "removed $AGY_PLUGIN"; fi
+  echo "Done. Your agents, versions and traces in $ROOT are untouched."
+}
+
+# ---------- versions ----------
+cmd_list() {
+  need_init; local a v; a="$(active)"
+  for d in "$VERSIONS"/*/; do v="$(basename "$d")"; if [ "$v" = "$a" ]; then echo "* $v (active)"; else echo "  $v"; fi; done
+}
+
+cmd_new() {
+  need_init
+  local new="${1:-}" from="${2:-$(active)}"
+  [ -n "$new" ] || die "usage: roster new <vN> [from]"
+  case "$new" in */*|.*) die "invalid version name: $new" ;; esac
+  [ -d "$VERSIONS/$from" ] || die "no such version: $from"
+  [ -e "$VERSIONS/$new" ] && die "$new already exists"
+  cp -R "$VERSIONS/$from" "$VERSIONS/$new"
+  echo "$new" > "$VERSIONS/$new/VERSION"
+  sed_i "s/^\*\*Version:\*\* [^ ]*/**Version:** $new/" "$VERSIONS/$new/AGENTS.md"
+  local tmp; tmp="$(mktemp)"
+  { echo "# Changelog"; echo; echo "## $new — $(date +%Y-%m-%d)"; echo "Based on $from."; echo "- (describe changes)"; echo
+    tail -n +2 "$VERSIONS/$new/CHANGELOG.md" 2>/dev/null || true; } > "$tmp"
+  mv "$tmp" "$VERSIONS/$new/CHANGELOG.md"
+  echo "Created $VERSIONS/$new from $from. Edit it, then: roster use $new"
+}
+
+cmd_use() {
+  need_init
+  local v="${1:-}" a; a="$(active)"
+  [ -n "$v" ] || die "usage: roster use <vN>"
+  [ -d "$VERSIONS/$v" ] || die "no such version: $v"
+  [ "$a" = "$v" ] && { echo "$v is already active"; return 0; }
+  echo "$a" > "$PREV_FILE"
+  ln -sfn "versions/$v" "$CURRENT"
+  ensure_trace_dirs
+  [ -d "$AGY_PLUGIN" ] && gen_agy
+  echo "Active version: $v (previous: $a). Start a new session in each tool to pick it up."
+}
+
+cmd_rollback() { [ -f "$PREV_FILE" ] || die "no previous version recorded"; cmd_use "$(cat "$PREV_FILE")"; }
+
+cmd_diff() {
+  need_init
+  local a="${1:-}" b="${2:-$(active)}"
+  [ -n "$a" ] || die "usage: roster diff <vA> [vB]"
+  [ -d "$VERSIONS/$a" ] && [ -d "$VERSIONS/$b" ] || die "unknown version"
+  diff -ru "$VERSIONS/$a" "$VERSIONS/$b" || true
+}
+
+# ---------- traces / review ----------
+cmd_traces() {
+  need_init; local n f c
+  for n in $(agent_names); do
+    f="$ROOT/traces/$n/log.jsonl"; c=0; [ -f "$f" ] && c="$(wc -l < "$f" | tr -d ' ')"
+    printf "  %-20s %s\n" "$n" "$c"
+  done
+}
+
+cmd_status() {
+  need_init
+  echo "roster $ROSTER_VERSION · home $ROOT"
+  echo "Active version: $(active)    Previous: $(cat "$PREV_FILE" 2>/dev/null || echo none)"
+  echo; echo "Links:"
+  printf "  %-26s %s\n" "~/.claude/agents" "$(readlink "$HOME/.claude/agents" 2>/dev/null || echo 'not linked')"
+  if grep -qF "$(import_line)" "$HOME/.claude/CLAUDE.md" 2>/dev/null; then printf "  %-26s %s\n" "~/.claude/CLAUDE.md" "imports AGENTS.md"
+  else printf "  %-26s %s\n" "~/.claude/CLAUDE.md" "no import"; fi
+  printf "  %-26s %s\n" "~/.gemini/GEMINI.md" "$(readlink "$HOME/.gemini/GEMINI.md" 2>/dev/null || echo 'not linked')"
+  printf "  %-26s %s\n" "Antigravity plugin" "$([ -d "$AGY_PLUGIN" ] && echo "$AGY_PLUGIN" || echo 'not generated')"
+  printf "  %-26s %s\n" "~/.codex/AGENTS.md" "$(readlink "$HOME/.codex/AGENTS.md" 2>/dev/null || echo 'not linked')"
+  echo; echo "Trace lines:"; cmd_traces
+  local last; last="$(ls -1 "$ROOT/reviews"/*.md 2>/dev/null | tail -1 || true)"
+  echo; echo "Last review: ${last:-none}"
+}
+
+cmd_review() {
+  need_init
+  local tool="${1:-}"
+  if [ -z "$tool" ]; then if command -v claude >/dev/null; then tool=claude; elif command -v agy >/dev/null; then tool=agy; else die "need claude or agy on PATH"; fi; fi
+  local p="Act as the chief-of-staff agent defined in $(tilde_root)/current/agents/chief-of-staff.md. Run its weekly review procedure over $(tilde_root)/traces, write the review into $(tilde_root)/reviews/, append your trace line, and print the summary and recommended changes."
+  mkdir -p "$ROOT/reviews"; cd "$ROOT"
+  case "$tool" in
+    claude) claude -p "$p" --permission-mode acceptEdits ;;
+    agy)    agy -p "$p" --mode accept-edits ;;
+    *) die "unknown tool: $tool (use claude or agy)" ;;
+  esac
+}
+
+# ---------- main ----------
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+for a in "$@"; do [ "$a" = "--dry-run" ] && DRY=1; done
+set -- $(for a in "$@"; do [ "$a" = "--dry-run" ] || printf '%s\n' "$a"; done)
+case "$cmd" in
+  init) cmd_init ;; link) cmd_link ;; unlink) cmd_unlink ;;
+  status) cmd_status ;; list) cmd_list ;; new) cmd_new "$@" ;; use) cmd_use "$@" ;;
+  rollback) cmd_rollback ;; diff) cmd_diff "$@" ;; traces) cmd_traces ;; review) cmd_review "$@" ;;
+  -v|--version|version) echo "roster $ROSTER_VERSION" ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
