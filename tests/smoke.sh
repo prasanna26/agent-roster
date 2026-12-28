@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2088  # literal "~/..." strings are expected file content
 # Smoke test: runs every roster command against a throwaway HOME.
 set -euo pipefail
 
